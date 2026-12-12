@@ -1,43 +1,22 @@
-# SFpark Parking Availability Project
+# SF Park Predict
 
-This repository contains the final project code for modeling and visualizing San Francisco parking availability.
+A map-first parking forecast for San Francisco. Pick a place, a day and a time, and see which nearby blocks are predicted to have parking open, colored on the map and ranked in a list.
 
-## Repository Structure
+Predictions come from a model trained on historical SFpark sensor data (2011 to 2013). They are not live availability.
 
-- `final_project.py` - Main data preparation and model comparison workflow.
-- `dashboard.py` - Streamlit dashboard entry point.
-- `dashboard_dash.py` - Dash dashboard version.
-- `model_api.py` - API-facing model helpers.
-- `models/` - Reusable model code.
-- `data/raw/` - Source data files used by the project.
-- `data/processed/` - Processed modeling sample used by the modeling workflow.
-- `analysis/` - Model comparison scripts, generated metrics, prediction outputs, and reports.
-- `analysis/eda/` - Exploratory analysis only. These files are not imported by the main app or model pipeline.
-- `script/` - Supporting notebooks and visualization scripts from teammates.
-- `output/` - Saved figures and visual outputs.
+More about the project: https://isaacoliva.io/projects/sfparkpredict/
 
-## Main Workflow
-
-Install dependencies:
+## Run it
 
 ```bash
 pip install -r requirements.txt
-```
-
-Run the main project workflow:
-
-```bash
-python final_project.py
-```
-
-Run the Streamlit dashboard:
-
-```bash
 streamlit run dashboard.py
 ```
 
-Run the model comparison report:
+## What is in here
 
-```bash
-python analysis/generate_report.py
-```
+- `dashboard.py` - the Streamlit app (entry point).
+- `ui/theme.css` - the app's visual design.
+- `.streamlit/config.toml` - theme colors and chrome settings.
+- `final_project.py` and `models/` - data preparation and the prediction model.
+- `data/` - the sensor history, weather, events and SFMTA block geometry the model uses.

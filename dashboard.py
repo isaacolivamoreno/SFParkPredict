@@ -1,38 +1,63 @@
-"""Dashboard for the historical SFpark next-hour occupancy model.
+"""SF Park Predict: a map-first parking forecast for San Francisco.
 
-Start it from the project environment with either command:
+Pick a place and a time, then see which nearby blocks are predicted to have
+parking open. Predictions come from the historical SFpark sensor model in
+final_project.py.
 
-    python "Final Project.py" --dashboard
+Run with:
     streamlit run dashboard.py
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import html
 import importlib.util
 import io
 import json
 import math
-from datetime import date, datetime, time
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-
 PROJECT_DIR = Path(__file__).resolve().parent
-# Use the refactored main module `final_project.py` instead of the old filename with spaces.
 MODEL_FILE = PROJECT_DIR / "final_project.py"
+THEME_FILE = PROJECT_DIR / "ui" / "theme.css"
+IMG_DIR = PROJECT_DIR / "ui" / "img"
 DASHBOARD_ROW_LIMIT = 100_000
+ABOUT_URL = "https://isaacoliva.io/projects/sfparkpredict/"
+BLOCK_MILES = 0.08  # one city block, approximated
+
+# Palette taken from the SF Park Predict slide deck: asphalt charcoal, crosswalk gold.
+GOLD = "#fed681"
+GOLD_DEEP = "#e0a12e"
+ASPHALT = "#2b2b2b"
+INK = "#151515"
+BAND_HIGH, BAND_MID, BAND_LOW = "#2f8f5f", "#ee8a1c", "#c9372c"
+BAND_NONE = "#b9afa5"
+SF_CENTER = {"lat": 37.7885, "lon": -122.4170}
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+PRESETS = {
+    "Financial District": (37.7946, -122.3999),
+    "Fisherman's Wharf": (37.8080, -122.4177),
+    "Civic Center": (37.7793, -122.4193),
+    "Marina": (37.8015, -122.4368),
+    "Mission": (37.7599, -122.4148),
+    "Fillmore": (37.7840, -122.4333),
+}
 
 
+# ---------------------------------------------------------------- model + data
 def _load_project_module():
-    """Import the project file even though its filename contains a space."""
     specification = importlib.util.spec_from_file_location(
         "sfpark_final_project", MODEL_FILE
     )
@@ -46,19 +71,14 @@ def _load_project_module():
 project = _load_project_module()
 
 
-@st.cache_resource(show_spinner="Loading historical sensor data and training the model...")
-def load_dashboard_assets(source_size: int, source_mtime: float):
-    """Load and fit once, then reuse the result across dashboard interactions."""
-    del source_size, source_mtime  # Cache invalidation keys.
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        project_data = project.prepare_project_data(
-            row_limit=DASHBOARD_ROW_LIMIT
-        )
+@st.cache_resource(show_spinner=False)
+def load_assets(source_size: int, source_mtime: float):
+    """Load the sensor history and fit the model once per server process."""
+    del source_size, source_mtime  # cache keys
+    with contextlib.redirect_stdout(io.StringIO()):
+        project_data = project.prepare_project_data(row_limit=DASHBOARD_ROW_LIMIT)
         model_results = project.train_and_evaluate_model(
-            project_data["modeling"],
-            max_rows=None,
-            include_catboost=False,
+            project_data["modeling"], max_rows=None, include_catboost=False
         )
     return project_data, model_results
 
@@ -75,28 +95,13 @@ def _source_signature() -> tuple[int, float]:
     return status.st_size, status.st_mtime
 
 
-def _formatted_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
-    display = metrics.reset_index().rename(columns={"Model": "model"}).copy()
-    display["MAE"] *= 100
-    display["RMSE"] *= 100
-    display["Within 10 percentage points"] *= 100
-    return display
-
-
 @st.cache_data(show_spinner=False)
 def load_blockfaces(source_size: int, source_mtime: float) -> pd.DataFrame:
-    """Load official SFMTA block geometry and calculate segment midpoints."""
+    """Official SFMTA blockface geometry with midpoints and a readable label."""
     del source_size, source_mtime
-    # Read the CSV and validate expected columns. Provide helpful errors
-    if not project.BLOCKFACE_FILE.exists():
-        raise FileNotFoundError(
-            f"Blockface file not found: {project.BLOCKFACE_FILE}. "
-            "Restore the official SFMTA block-coordinate CSV and redeploy."
-        )
-
-    blockfaces = pd.read_csv(project.BLOCKFACE_FILE)
-
-    expected_cols = [
+    frame = pd.read_csv(project.BLOCKFACE_FILE)
+    frame.columns = [str(c).strip().lower() for c in frame.columns]
+    numeric = [
         "blockface_id",
         "block_id",
         "endpt1_longitude",
@@ -104,70 +109,30 @@ def load_blockfaces(source_size: int, source_mtime: float) -> pd.DataFrame:
         "endpt2_longitude",
         "endpt2_latitude",
     ]
-    optional_label_cols = [
-        "street_name",
-        "fm_addr_no",
-        "to_addr_no",
-    ]
+    for column in numeric:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.dropna(subset=numeric).copy()
+    frame["block_id"] = frame["block_id"].astype("int64")
+    frame["mid_lat"] = (frame["endpt1_latitude"] + frame["endpt2_latitude"]) / 2
+    frame["mid_lon"] = (frame["endpt1_longitude"] + frame["endpt2_longitude"]) / 2
+    return frame
 
-    # Quick success path
-    missing = [c for c in expected_cols if c not in blockfaces.columns]
-    optional_missing = [c for c in optional_label_cols if c not in blockfaces.columns]
-    if missing or optional_missing:
-        # Try case-insensitive and normalized-name mapping to be forgiving of header variations
-        import re
 
-        def normalize(name: str) -> str:
-            return re.sub(r"[^a-z0-9]", "", name.lower())
+def _now_local() -> datetime:
+    try:
+        from zoneinfo import ZoneInfo
 
-        cols_map = {normalize(c): c for c in blockfaces.columns}
-        created = False
-        for exp in expected_cols + optional_label_cols:
-            if exp in blockfaces.columns:
-                continue
-            key = normalize(exp)
-            if key in cols_map:
-                # create a normalized column matching the expected name
-                blockfaces[exp] = blockfaces[cols_map[key]]
-                created = True
-
-        # Recompute missing after attempted mapping
-        missing = [c for c in expected_cols if c not in blockfaces.columns]
-        if missing:
-            raise KeyError(
-                f"Blockface CSV is missing expected columns: {missing}. "
-                f"Found columns: {list(blockfaces.columns)}. "
-                "Ensure the CSV contains the standard SFMTA blockface columns or rename headers accordingly."
-            )
-
-    # Convert expected numeric columns and drop invalid rows
-    numeric_columns = [
-        "blockface_id",
-        "block_id",
-        "endpt1_longitude",
-        "endpt1_latitude",
-        "endpt2_longitude",
-        "endpt2_latitude",
-    ]
-    for column in numeric_columns:
-        blockfaces[column] = pd.to_numeric(blockfaces[column], errors="coerce")
-    blockfaces.dropna(subset=numeric_columns, inplace=True)
-    blockfaces["block_id"] = blockfaces["block_id"].astype("int32")
-    blockfaces["midpoint_latitude"] = (
-        blockfaces["endpt1_latitude"] + blockfaces["endpt2_latitude"]
-    ) / 2
-    blockfaces["midpoint_longitude"] = (
-        blockfaces["endpt1_longitude"] + blockfaces["endpt2_longitude"]
-    ) / 2
-    return blockfaces
+        return datetime.now(ZoneInfo("America/Los_Angeles"))
+    except Exception:  # tzdata missing on slim images
+        return datetime.now(timezone(timedelta(hours=-8)))
 
 
 @st.cache_data(ttl=7 * 24 * 60 * 60, show_spinner=False)
 def geocode_destination(destination: str) -> dict[str, object]:
-    """Resolve one San Francisco destination through OpenStreetMap Nominatim."""
+    """Resolve a San Francisco place through OpenStreetMap Nominatim."""
     query = destination.strip()
     if not query:
-        raise ValueError("Enter a destination address or place name.")
+        raise ValueError("empty")
     if "san francisco" not in query.casefold():
         query = f"{query}, San Francisco, CA"
     parameters = urlencode(
@@ -187,10 +152,7 @@ def geocode_destination(destination: str) -> dict[str, object]:
     with urlopen(request, timeout=15, context=project.SSL_CONTEXT) as response:
         matches = json.load(response)
     if not matches:
-        raise ValueError(
-            "That destination could not be found in San Francisco. Try a full "
-            "street address or a well-known place."
-        )
+        raise LookupError("not found")
     return {
         "latitude": float(matches[0]["lat"]),
         "longitude": float(matches[0]["lon"]),
@@ -198,680 +160,681 @@ def geocode_destination(destination: str) -> dict[str, object]:
     }
 
 
-def distances_in_miles(
-    latitude: pd.Series,
-    longitude: pd.Series,
-    destination_latitude: float,
-    destination_longitude: float,
-) -> np.ndarray:
-    """Calculate great-circle distance from a destination to many points."""
-    latitudes = np.radians(latitude.astype(float).to_numpy())
-    longitudes = np.radians(longitude.astype(float).to_numpy())
-    destination_latitude_radians = math.radians(destination_latitude)
-    destination_longitude_radians = math.radians(destination_longitude)
-    latitude_delta = latitudes - destination_latitude_radians
-    longitude_delta = longitudes - destination_longitude_radians
-    haversine = (
-        np.sin(latitude_delta / 2) ** 2
-        + np.cos(destination_latitude_radians)
-        * np.cos(latitudes)
-        * np.sin(longitude_delta / 2) ** 2
-    )
-    return 2 * 3958.8 * np.arcsin(np.sqrt(haversine))
+def distances_in_miles(lat: pd.Series, lon: pd.Series, d_lat: float, d_lon: float):
+    """Great-circle distance from a point to many points."""
+    la = np.radians(lat.astype(float).to_numpy())
+    lo = np.radians(lon.astype(float).to_numpy())
+    dla, dlo = math.radians(d_lat), math.radians(d_lon)
+    h = np.sin((la - dla) / 2) ** 2 + np.cos(dla) * np.cos(la) * np.sin((lo - dlo) / 2) ** 2
+    return 2 * 3958.8 * np.arcsin(np.sqrt(h))
 
 
-def radius_circle(
-    latitude: float,
-    longitude: float,
-    radius_miles: float,
-    points: int = 72,
-) -> tuple[list[float], list[float]]:
-    """Create a geographic circle used to show the approximate search range."""
-    angular_distance = radius_miles / 3958.8
-    latitude_radians = math.radians(latitude)
-    longitude_radians = math.radians(longitude)
-    circle_latitudes: list[float] = []
-    circle_longitudes: list[float] = []
-    for bearing in np.linspace(0, 2 * math.pi, points, endpoint=True):
-        circle_latitude = math.asin(
-            math.sin(latitude_radians) * math.cos(angular_distance)
-            + math.cos(latitude_radians)
-            * math.sin(angular_distance)
-            * math.cos(bearing)
+def radius_circle(lat: float, lon: float, radius_miles: float, points: int = 72):
+    """Geographic circle used to show the search range."""
+    ang = radius_miles / 3958.8
+    la, lo = math.radians(lat), math.radians(lon)
+    lats, lons = [], []
+    for b in np.linspace(0, 2 * math.pi, points, endpoint=True):
+        c_lat = math.asin(
+            math.sin(la) * math.cos(ang) + math.cos(la) * math.sin(ang) * math.cos(b)
         )
-        circle_longitude = longitude_radians + math.atan2(
-            math.sin(bearing)
-            * math.sin(angular_distance)
-            * math.cos(latitude_radians),
-            math.cos(angular_distance)
-            - math.sin(latitude_radians) * math.sin(circle_latitude),
+        c_lon = lo + math.atan2(
+            math.sin(b) * math.sin(ang) * math.cos(la),
+            math.cos(ang) - math.sin(la) * math.sin(c_lat),
         )
-        circle_latitudes.append(math.degrees(circle_latitude))
-        circle_longitudes.append(math.degrees(circle_longitude))
-    return circle_latitudes, circle_longitudes
+        lats.append(math.degrees(c_lat))
+        lons.append(math.degrees(c_lon))
+    return lats, lons
 
 
+# -------------------------------------------------------------------- helpers
+def band_of(availability: float | None) -> str:
+    if availability is None or pd.isna(availability):
+        return "none"
+    if availability >= 40:
+        return "high"
+    if availability >= 20:
+        return "mid"
+    return "low"
+
+
+BAND_COLOR = {"high": BAND_HIGH, "mid": BAND_MID, "low": BAND_LOW, "none": BAND_NONE}
+BAND_LABEL = {
+    "high": "Higher availability",
+    "mid": "Moderate",
+    "low": "Limited",
+    "none": "No forecast",
+}
+
+
+def hour_label(hour: int) -> str:
+    return f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+
+def pretty_street(name: str) -> str:
+    text = str(name).strip().title()
+    text = re.sub(r"(\d)(St|Nd|Rd|Th)\b", lambda m: m.group(1) + m.group(2).lower(), text)
+    return text.replace("Mcallister", "McAllister")
+
+
+def split_block(label: str) -> tuple[str, str]:
+    """'GROVE ST 300' -> ('Grove St', '300 block')."""
+    match = re.match(r"^(.*?)[\s]+(\d+)\s*$", str(label).strip())
+    if match:
+        number = int(match.group(2))
+        return pretty_street(match.group(1)), (f"{number} block" if number else "")
+    return pretty_street(label), ""
+
+
+def short_place(display_name: str) -> str:
+    return str(display_name).split(",")[0].strip() or "Selected place"
+
+
+def is_mobile_client() -> bool:
+    try:
+        agent = str(st.context.headers.get("User-Agent", "")).lower()
+    except Exception:
+        return False
+    return any(k in agent for k in ("iphone", "android", "mobile", "ipad"))
+
+
+def zoom_for(radius_miles: float) -> float:
+    base = 14.7 if is_mobile_client() else 15.0
+    return base - math.log2(max(radius_miles, BLOCK_MILES) / 0.24)
+
+
+@st.cache_data(show_spinner=False)
+def img_uri(name: str) -> str:
+    """Inline a bundled image (from the project's own slide deck) as a data URI."""
+    raw = (IMG_DIR / name).read_bytes()
+    kind = "jpeg" if name.endswith(".jpg") else "png"
+    return f"data:image/{kind};base64," + base64.b64encode(raw).decode("ascii")
+
+
+def e(value: object) -> str:
+    return html.escape(str(value), quote=True)
+
+
+# --------------------------------------------------------------------- page
 st.set_page_config(
-    page_title="SFpark Historical Parking Finder",
+    page_title="SF Park Predict",
     page_icon="🅿️",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
-
-st.title("SFpark historical parking finder")
-st.caption(
-    "A proof-of-concept model that predicts parking occupancy one hour ahead "
-    "using San Francisco sensor data from the 2011–2013 SFpark pilot."
-)
-
-st.header("Start here: what does the model predict?")
-explanation_columns = st.columns(2)
-with explanation_columns[0]:
-    st.markdown(
-        """
-        #### Prediction
-
-        The model predicts **the percentage of measured parking time that will
-        be occupied on the same block one hour later**.
-
-        Example: a prediction of **72% occupancy** means the model expects the
-        block's measured spaces to be occupied about 72% of the next hour.
-        Estimated availability would be approximately **28%**.
-        """
-    )
-with explanation_columns[1]:
-    st.markdown(
-        """
-        #### Intended use
-
-        This dashboard demonstrates whether historical parking patterns can be
-        predicted from current occupancy, location, time, rate, weather, and
-        citywide event information.
-
-        It does **not** show live parking because its sensors stopped reporting
-        after the historical SFpark pilot.
-        """
-    )
-
-st.warning(
-    "Historical proof of concept: recommendations below describe what the old "
-    "sensor data suggests for a similar weekday and hour. They do not confirm "
-    "that a parking space is open today."
-)
-
-try:
-    data, results = load_dashboard_assets(*_source_signature())
-except ModuleNotFoundError as error:
-    st.error(
-        f"A dashboard dependency is missing: {error.name}. Install the project "
-        "requirements, then start the dashboard again."
-    )
-    st.code("python -m pip install -r requirements.txt")
-    st.stop()
-except Exception as error:
-    st.error(f"The dashboard could not prepare the model: {error}")
-    st.stop()
-
-modeling = data["modeling"]
-metrics = _formatted_metrics(results["metrics"])
-selected_model_name = results["selected_model_name"]
-model_row = metrics.loc[metrics["model"].eq(selected_model_name)].iloc[0]
-baseline_row = metrics.loc[metrics["model"].eq("Current-occupancy baseline")].iloc[0]
-mae_improvement = 100 * (baseline_row["MAE"] - model_row["MAE"]) / baseline_row["MAE"]
-
-st.header("1. Find predicted parking near a destination")
 st.markdown(
-    "Enter a San Francisco address or place and an arrival time. The map shows "
-    "historical SFpark blocks within approximately six city blocks, colored by "
-    "their predicted available share one hour later."
+    "<style>"
+    + THEME_FILE.read_text(encoding="utf-8").replace("{{ASPHALT}}", img_uri("asphalt.jpg"))
+    + "</style>",
+    unsafe_allow_html=True,
 )
 
-if "parking_destination" not in st.session_state:
-    st.session_state.parking_destination = {
-        "query": "Financial District, San Francisco, CA",
-        "display_name": "Financial District, San Francisco, California",
-        "latitude": 37.7946,
-        "longitude": -122.3999,
-    }
-
-with st.form("destination_search"):
-    search_columns = st.columns([3, 1.2, 1.2, 1.2])
-    destination_query = search_columns[0].text_input(
-        "Where do you want to go?",
-        value=st.session_state.parking_destination["query"],
-        placeholder="Example: 1 Dr Carlton B Goodlett Pl",
-        help="Enter a San Francisco address, landmark, or place name.",
-    )
-    arrival_date = search_columns[1].date_input(
-        "Arrival date",
-        value=date.today(),
-        help="The date determines the weekday pattern; the source is historical.",
-    )
-    arrival_hour = search_columns[2].selectbox(
-        "Arrival time",
-        options=list(range(24)),
-        index=12,
-        format_func=lambda hour: datetime.combine(
-            date.today(), time(hour=hour)
-        ).strftime("%I:00 %p"),
-    )
-    search_blocks = search_columns[3].slider(
-        "Approx. blocks",
-        min_value=3,
-        max_value=10,
-        value=6,
-        help="One block is approximated as 0.08 mile; this is not a walking-route distance.",
-    )
-    destination_submitted = st.form_submit_button(
-        "Predict nearby parking", type="primary"
-    )
-
-if destination_submitted:
-    try:
-        with st.spinner("Finding the destination..."):
-            resolved_destination = geocode_destination(destination_query)
-        st.session_state.parking_destination = {
-            "query": destination_query.strip(),
-            **resolved_destination,
-        }
-    except Exception as error:
-        st.error(f"Destination search failed: {error}")
-
-destination = st.session_state.parking_destination
-radius_miles = search_blocks * 0.08
-prediction_time = pd.Timestamp.combine(arrival_date, time(hour=arrival_hour))
-
+LOADER_HTML = """
+<style>
+.spp-loader{position:fixed;inset:0;z-index:100;background:#2b2b2b url({{ASPHALT}});display:grid;place-items:center;font-family:Lato,Inter,system-ui,sans-serif}
+.spp-loader-card{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:24px}
+.spp-loader .spp-mark{width:64px;height:64px;border-radius:18px;background:#fed681;color:#151515;display:grid;place-items:center;font-weight:900;font-size:38px}
+.spp-loader-title{font-size:30px;font-weight:900;letter-spacing:-0.03em;margin-top:10px;color:#fed681}
+.spp-loader-sub{color:#d8d4cc;font-size:14px}
+.spp-loader-bar{width:200px;height:6px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;margin-top:12px}
+.spp-loader-bar i{display:block;width:40%;height:100%;border-radius:99px;background:#fed681;animation:spp-slide 1.2s ease-in-out infinite}
+@keyframes spp-slide{from{transform:translateX(-110%)}to{transform:translateX(260%)}}
+</style>
+<div class="spp-loader"><div class="spp-loader-card">
+  <div class="spp-mark"><span>P</span></div>
+  <div class="spp-loader-title">SF Park Predict</div>
+  <div class="spp-loader-sub">Loading the sensor history and warming up the model</div>
+  <div class="spp-loader-bar"><i></i></div>
+</div></div>
+""".replace("{{ASPHALT}}", img_uri("asphalt.jpg"))
+loader = st.empty()
+loader.markdown(LOADER_HTML, unsafe_allow_html=True)
 try:
+    data, results = load_assets(*_source_signature())
     blockface_status = project.BLOCKFACE_FILE.stat()
-    blockfaces = load_blockfaces(
-        blockface_status.st_size,
-        blockface_status.st_mtime,
-    ).copy()
-except FileNotFoundError:
-    st.error(
-        "The official SFMTA block-coordinate file is missing. Restore "
-        f"{project.BLOCKFACE_FILE.name} and reload the dashboard."
+    blockfaces = load_blockfaces(blockface_status.st_size, blockface_status.st_mtime)
+except Exception as error:  # pragma: no cover - surfaced to the user
+    loader.empty()
+    st.markdown(
+        "<div class='spp-fatal'><b>SF Park Predict could not start.</b>"
+        f"<p>{e(error)}</p></div>",
+        unsafe_allow_html=True,
     )
     st.stop()
+loader.empty()
+modeling = data["modeling"]
 
-blockfaces["distance_miles"] = distances_in_miles(
-    blockfaces["midpoint_latitude"],
-    blockfaces["midpoint_longitude"],
-    float(destination["latitude"]),
-    float(destination["longitude"]),
-)
-nearby_faces = blockfaces.loc[
-    blockfaces["distance_miles"].le(radius_miles)
-].copy()
-nearby_block_ids = nearby_faces["block_id"].drop_duplicates()
-block_predictions, prediction_context = project.predict_nearby_blocks(
-    modeling=modeling,
-    model_results=results,
-    block_ids=nearby_block_ids,
-    prediction_time=prediction_time,
-)
+# ---------------------------------------------------------------------- state
+now = _now_local()
+state = st.session_state
+state.setdefault("dest", None)
+state.setdefault("pending", None)  # a place waiting to be looked up
+state.setdefault("lookup_error", None)
+state.setdefault("selected", None)
+state.setdefault("last_map_pick", None)
+state.setdefault("day", WEEKDAYS[now.weekday()][:3])
+state.setdefault("hour", now.hour)
+state.setdefault("blocks", 3)
+state.setdefault("sort", "Most open")
+state.setdefault("q", "")
 
-circle_latitudes, circle_longitudes = radius_circle(
-    float(destination["latitude"]),
-    float(destination["longitude"]),
-    radius_miles,
-)
 
-if nearby_faces.empty:
-    parking_map = go.Figure()
-else:
-    block_distances = (
-        nearby_faces.groupby("block_id", as_index=False)["distance_miles"].min()
-    )
-    if not block_predictions.empty:
-        block_predictions = block_predictions.merge(
-            block_distances,
-            left_on="BLOCK_ID",
-            right_on="block_id",
-            how="left",
-        )
-        block_predictions["availability_band"] = np.select(
-            [
-                block_predictions["predicted_availability_percent"].ge(40),
-                block_predictions["predicted_availability_percent"].ge(20),
-            ],
-            ["Higher availability (40%+)", "Moderate availability (20–39%)"],
-            default="Limited availability (under 20%)",
-        )
-    prediction_columns = [
-        "BLOCK_ID",
-        "STREET_BLOCK",
-        "predicted_availability_percent",
-        "predicted_occupancy_percent",
-        "availability_band",
-    ]
-    prediction_layer = (
-        block_predictions[prediction_columns]
-        if not block_predictions.empty
-        else pd.DataFrame(columns=prediction_columns)
-    )
-    mapped_faces = nearby_faces.merge(
-        prediction_layer,
-        left_on="block_id",
-        right_on="BLOCK_ID",
-        how="left",
-    )
-    # tolerant lookup for street name column (accept different header variants)
-    _street_candidates = [
-        "street_name",
-        "STREET_NAME",
-        "street",
-        "streetname",
-        "STNAME",
-        "STREET",
-    ]
-    _found_street = next((c for c in _street_candidates if c in mapped_faces.columns), None)
-    _address_candidates = [
-        ("fm_addr_no", "to_addr_no"),
-        ("FM_ADDR_NO", "TO_ADDR_NO"),
-        ("from_addr_no", "to_addr_no"),
-        ("FROM_ADDR_NO", "TO_ADDR_NO"),
-    ]
-    _found_addresses = next(
-        (
-            (from_col, to_col)
-            for from_col, to_col in _address_candidates
-            if from_col in mapped_faces.columns and to_col in mapped_faces.columns
-        ),
-        None,
-    )
-    if _found_street is None or _found_addresses is None:
-        raise KeyError(
-            "Required blockface label columns not found. "
-            f"Tried street columns {_street_candidates} and address column pairs "
-            f"{_address_candidates}. Available columns: {list(mapped_faces.columns)}"
-        )
-    _from_addr_col, _to_addr_col = _found_addresses
-    official_block_label = (
-        mapped_faces[_found_street].astype("string").str.title()
-        + " "
-        + mapped_faces[_from_addr_col].astype("Int64").astype("string")
-        + "–"
-        + mapped_faces[_to_addr_col].astype("Int64").astype("string")
-    )
-    mapped_faces["map_block_name"] = (
-        mapped_faces["STREET_BLOCK"].astype("string").fillna(official_block_label)
-    )
-    mapped_faces["availability_band"] = (
-        mapped_faces["availability_band"]
-        .astype("string")
-        .fillna("No historical sensor prediction")
-    )
-    mapped_faces["availability_text"] = mapped_faces[
-        "predicted_availability_percent"
-    ].map(lambda value: f"{value:.1f}%" if pd.notna(value) else "Not available")
-    mapped_faces["occupancy_text"] = mapped_faces[
-        "predicted_occupancy_percent"
-    ].map(lambda value: f"{value:.1f}%" if pd.notna(value) else "Not available")
-    start_points = mapped_faces.assign(
-        endpoint_order=1,
-        latitude=mapped_faces["endpt1_latitude"],
-        longitude=mapped_faces["endpt1_longitude"],
-    )
-    end_points = mapped_faces.assign(
-        endpoint_order=2,
-        latitude=mapped_faces["endpt2_latitude"],
-        longitude=mapped_faces["endpt2_longitude"],
-    )
-    map_lines = pd.concat([start_points, end_points], ignore_index=True).sort_values(
-        ["blockface_id", "endpoint_order"]
-    )
-    parking_map = px.line_map(
-        map_lines,
-        lat="latitude",
-        lon="longitude",
-        color="availability_band",
-        line_group="blockface_id",
-        hover_name="map_block_name",
-        hover_data={
-            "availability_text": True,
-            "occupancy_text": True,
-            "distance_miles": ":.2f",
-            "latitude": False,
-            "longitude": False,
-            "blockface_id": False,
-            "availability_band": False,
-        },
-        labels={
-            "availability_text": "Predicted availability",
-            "occupancy_text": "Predicted occupancy",
-            "distance_miles": "Distance from destination (mi)",
-            "availability_band": "Prediction",
-        },
-        color_discrete_map={
-            "Higher availability (40%+)": "#16803C",
-            "Moderate availability (20–39%)": "#D97706",
-            "Limited availability (under 20%)": "#C2413B",
-            "No historical sensor prediction": "#7A7A7A",
-        },
-        category_orders={
-            "availability_band": [
-                "Higher availability (40%+)",
-                "Moderate availability (20–39%)",
-                "Limited availability (under 20%)",
-                "No historical sensor prediction",
-            ]
-        },
-        center={
-            "lat": float(destination["latitude"]),
-            "lon": float(destination["longitude"]),
-        },
-        zoom=14,
-        map_style="open-street-map",
-    )
-    for map_trace in parking_map.data:
-        map_trace.line.width = (
-            4 if map_trace.name == "No historical sensor prediction" else 8
-        )
+def on_search() -> None:
+    query = (state.q or "").strip()
+    if query:
+        state.pending = {"query": query}
+        state.lookup_error = None
+        state.selected = None
 
-parking_map.add_trace(
-    go.Scattermap(
-        lat=circle_latitudes,
-        lon=circle_longitudes,
-        mode="lines",
-        line={"color": "#2563EB", "width": 2},
-        name=f"Approx. {search_blocks}-block range",
-        hoverinfo="skip",
-    )
-)
-parking_map.add_trace(
-    go.Scattermap(
-        lat=[float(destination["latitude"])],
-        lon=[float(destination["longitude"])],
-        mode="markers",
-        marker={"size": 16, "color": "#2563EB"},
-        text=[destination["display_name"]],
-        hovertemplate="Destination<br>%{text}<extra></extra>",
-        name="Destination",
-    )
-)
-parking_map.update_layout(
-    height=620,
-    map={
-        "style": "open-street-map",
-        "center": {
-            "lat": float(destination["latitude"]),
-            "lon": float(destination["longitude"]),
-        },
-        "zoom": 14,
-    },
-    margin={"l": 0, "r": 0, "t": 10, "b": 0},
-    legend={"orientation": "h", "yanchor": "bottom", "y": 1.01},
-)
-st.plotly_chart(parking_map, use_container_width=True)
 
-if nearby_faces.empty:
-    st.warning(
-        "No official SFMTA metered blockfaces fall inside this search range. "
-        "All streets are still visible on the OpenStreetMap basemap."
-    )
-elif block_predictions.empty:
-    st.warning(
-        f"The map shows {nearby_faces['blockface_id'].nunique():,} official metered "
-        "blockfaces in gray, but none have matching historical SFpark sensor data "
-        "for a prediction. All other streets remain visible on the basemap."
-    )
-else:
-    st.caption(
-        f"Showing {nearby_faces['blockface_id'].nunique():,} official metered "
-        f"blockfaces within approximately {radius_miles:.2f} mile, including "
-        f"{len(block_predictions):,} historically modeled blocks near "
-        f"{destination['display_name']}. Gray blockfaces "
-        f"have no historical prediction. Predictions use "
-        f"{prediction_context['matching_rows']:,} historical observations with "
-        f"{prediction_context['reference_level']}."
-    )
-    best_blocks = (
-        block_predictions.sort_values(
-            ["predicted_availability_percent", "distance_miles"],
-            ascending=[False, True],
-        )
-        .head(10)
-        .copy()
-    )
-    best_blocks.insert(0, "Rank", np.arange(1, len(best_blocks) + 1))
-    best_blocks = best_blocks.rename(
-        columns={
-            "STREET_BLOCK": "Recommended block",
-            "PM_DISTRICT_NAME": "District",
-            "predicted_availability_percent": "Predicted availability (%)",
-            "predicted_occupancy_percent": "Predicted occupancy (%)",
-            "distance_miles": "Distance (miles)",
-        }
-    )
-    st.dataframe(
-        best_blocks[
-            [
-                "Rank",
-                "Recommended block",
-                "District",
-                "Predicted availability (%)",
-                "Predicted occupancy (%)",
-                "Distance (miles)",
-            ]
-        ],
-        column_config={
-            "Predicted availability (%)": st.column_config.NumberColumn(format="%.1f%%"),
-            "Predicted occupancy (%)": st.column_config.NumberColumn(format="%.1f%%"),
-            "Distance (miles)": st.column_config.NumberColumn(format="%.2f"),
-        },
-        hide_index=True,
-        use_container_width=True,
-    )
-
-st.caption(
-    "Map geometry: SFMTA/DataSF. Basemap and destination search: OpenStreetMap. "
-    "Every street remains visible on the basemap; the overlay outlines official "
-    "metered blockfaces. The radius is straight-line distance, not a walking route."
-)
-
-st.divider()
-st.header("2. How accurate is the model?")
-st.caption(
-    f"The interactive website uses {DASHBOARD_ROW_LIMIT:,} parking records so it "
-    f"starts quickly. It trained on {results['training_rows']:,} usable "
-    f"earlier observations and tested on {results['testing_rows']:,} later, unseen "
-    f"observations beginning {results['split_date']:%B %d, %Y}."
-)
-
-histogram_row = metrics.loc[
-    metrics["model"].eq("Histogram gradient boosting")
-].iloc[0]
-catboost_rows = metrics.loc[metrics["model"].eq("CatBoost categorical model")]
-if selected_model_name == "CatBoost categorical model":
-    st.success(
-        "CatBoost had the lowest average test error, so it is used for the "
-        "street estimates below."
-    )
-elif not catboost_rows.empty:
-    catboost_row = catboost_rows.iloc[0]
-    st.info(
-        f"CatBoost was tested, but it did not improve accuracy: its average "
-        f"error was {catboost_row['MAE']:.2f} occupancy points versus "
-        f"{histogram_row['MAE']:.2f} for histogram gradient boosting. "
-        f"Therefore, **{selected_model_name}** remains the prediction model."
-    )
-else:
-    st.info(
-        "This larger run focuses on histogram gradient boosting because CatBoost "
-        "was less accurate in the earlier controlled comparison and substantially "
-        "slower as the training data grew."
-    )
-
-metric_columns = st.columns(5)
-metric_columns[0].metric(
-    "Average error (MAE) ↓",
-    f"{model_row['MAE']:.1f} occupancy points",
-    help="Average difference between predicted and actual occupancy. Lower is better.",
-)
-metric_columns[1].metric(
-    "Large-error score (RMSE) ↓",
-    f"{model_row['RMSE']:.1f} occupancy points",
-    help="Penalizes large misses more heavily than MAE. Lower is better.",
-)
-metric_columns[2].metric(
-    "Variation explained (R²) ↑",
-    f"{model_row['R2']:.3f}",
-    help="Share of occupancy variation explained by the model. Closer to 1 is better.",
-)
-metric_columns[3].metric(
-    "Within 10 points ↑",
-    f"{model_row['Within 10 percentage points']:.1f}%",
-    help="Share of predictions within 10 occupancy percentage points of the actual result.",
-)
-metric_columns[4].metric(
-    "MAE improvement ↑",
-    f"{mae_improvement:.1f}%",
-    "vs. assuming no change",
-)
-
-st.success(
-    f"Plain-language result: the prediction is off by about {model_row['MAE']:.1f} "
-    "occupancy percentage points on average. For example, if actual occupancy "
-    f"is 70%, a typical error of this size is approximately "
-    f"{70 - model_row['MAE']:.1f}% to {70 + model_row['MAE']:.1f}%."
-)
-
-error_comparison = metrics.melt(
-    id_vars="model",
-    value_vars=["MAE", "RMSE"],
-    var_name="metric",
-    value_name="occupancy_point_error",
-)
-error_comparison["metric"] = error_comparison["metric"].replace(
-    {"MAE": "Average error (MAE)", "RMSE": "Large-error score (RMSE)"}
-)
-error_chart = px.bar(
-    error_comparison,
-    x="metric",
-    y="occupancy_point_error",
-    color="model",
-    barmode="group",
-    text_auto=".1f",
-    labels={
-        "metric": "Error measure — lower is better",
-        "occupancy_point_error": "Occupancy-percentage-point error",
-        "model": "Compared method",
-    },
-    title="Prediction error on later, unseen dates (lower is better)",
-)
-error_chart.update_layout(legend_title_text="Compared method")
-st.plotly_chart(error_chart, use_container_width=True)
-
-prediction_sample = results["predictions"].copy()
-if len(prediction_sample) > 3_000:
-    prediction_sample = prediction_sample.sample(3_000, random_state=42)
-prediction_sample["Actual next-hour occupancy (%)"] = (
-    100 * prediction_sample["actual_next_hour"]
-)
-prediction_sample["Predicted next-hour occupancy (%)"] = (
-    100 * prediction_sample["predicted_next_hour"]
-)
-scatter_chart = px.scatter(
-    prediction_sample,
-    x="Actual next-hour occupancy (%)",
-    y="Predicted next-hour occupancy (%)",
-    opacity=0.35,
-    title="Actual vs. predicted occupancy (points closer to the diagonal are better)",
-)
-scatter_chart.add_trace(
-    go.Scatter(
-        x=[0, 100],
-        y=[0, 100],
-        mode="lines",
-        name="Perfect prediction",
-        line={"color": "black", "dash": "dash"},
-    )
-)
-scatter_chart.update_xaxes(range=[0, 100])
-scatter_chart.update_yaxes(range=[0, 100])
-st.plotly_chart(scatter_chart, use_container_width=True)
-
-error_distribution = 100 * results["predictions"]["absolute_error"]
-histogram = px.histogram(
-    x=error_distribution,
-    nbins=40,
-    labels={"x": "Absolute prediction error (occupancy percentage points)"},
-    title="Distribution of prediction errors (more observations near zero are better)",
-)
-histogram.update_layout(yaxis_title="Number of test predictions", showlegend=False)
-st.plotly_chart(histogram, use_container_width=True)
-
-with st.expander("Metric definitions"):
-    st.markdown(
-        """
-        - **MAE:** average absolute difference between predicted and actual
-          occupancy. Lower is better.
-        - **RMSE:** error measure that gives extra weight to large misses. Lower
-          is better.
-        - **R²:** proportion of occupancy variation explained by the model.
-          Closer to 1 is better.
-        - **Within 10 points:** percentage of predictions no more than ten
-          occupancy percentage points from the observed value. Higher is better.
-        - **No-change baseline:** assumes next-hour occupancy will equal current
-          occupancy. The trained model should outperform this simple rule.
-        - **Histogram gradient boosting:** converts location categories into
-          numeric codes and learns nonlinear changes from current occupancy.
-        - **CatBoost categorical model:** handles block, district, and weekday
-          categories directly. It is included as a fair experiment, but the
-          dashboard uses whichever trained model has the lower test MAE.
-        """
-    )
-
-with st.expander("What information influences the occupancy prediction?"):
-    feature_names = {
-        "hour": "Time of day",
-        "occupancy": "Current occupancy",
-        "TOTAL_OCCUPIED_TIME": "Current measured occupied time",
-        "TOTAL_VACANT_TIME": "Current measured vacant time",
-        "TOTAL_UNKNOWN_TIME": "Current unknown sensor time",
-        "RATE": "Parking rate",
-        "PM_DISTRICT_NAME": "Parking district",
-        "BLOCK_ID": "Parking block",
-        "day_of_week": "Day of week",
-        "is_weekend": "Weekend indicator",
-        "min_temp_f": "Minimum daily temperature",
-        "max_temp_f": "Maximum daily temperature",
-        "average_temp_f": "Average daily temperature",
-        "precipitation_inches": "Daily precipitation",
-        "is_raining": "Rain indicator",
-        "event_count": "Number of citywide events",
-        "has_event": "Citywide event indicator",
+def pick_preset(name: str) -> None:
+    lat, lon = PRESETS[name]
+    state.dest = {
+        "query": name,
+        "label": name,
+        "latitude": lat,
+        "longitude": lon,
+        "display_name": f"{name}, San Francisco",
     }
-    importance = results["feature_importance"].head(12).sort_values("importance").copy()
-    importance["feature"] = importance["feature"].replace(feature_names)
-    st.caption(
-        "Longer bars mean shuffling that input caused a larger loss of test "
-        "accuracy. Importance does not show whether the input raises or lowers occupancy."
-    )
-    importance_chart = px.bar(
-        importance,
-        x="importance",
-        y="feature",
-        orientation="h",
-        labels={
-            "importance": "Loss of accuracy when shuffled — larger means more important",
-            "feature": "Model input",
-        },
-        title="Inputs that most affect next-hour occupancy accuracy",
-    )
-    st.plotly_chart(importance_chart, use_container_width=True)
+    state.q = name
+    state.lookup_error = None
+    state.pending = None
+    state.selected = None
 
-st.divider()
-st.header("Important limitations")
-st.markdown(
-    """
-    - Sensor observations are from **2011–2013**, so they may not represent
-      current rates, travel patterns, construction, or curb regulations.
-    - The model covers only blocks represented in the historical SFpark data.
-    - Events are citywide daily indicators because the event file has no coordinates.
-    - Some observations contain abrupt occupancy changes that may reflect real
-      turnover, sensor resets, or measurement problems.
-    - This dashboard should be presented as an academic proof of concept, not a
-      live navigation or parking-guarantee product.
-    """
+
+def pick_block(block_id: int) -> None:
+    state.selected = int(block_id)
+
+
+def clear_place() -> None:
+    state.dest = None
+    state.q = ""
+    state.selected = None
+    state.lookup_error = None
+
+
+# --------------------------------------------------------------------- panel
+panel = st.container(key="panel")
+with panel:
+    st.markdown(
+        f"""
+        <div class="spp-sheet-handle" id="spp-handle" role="button" aria-label="Expand or collapse panel"><i></i></div>
+        <div class="spp-header">
+          <div class="spp-brand">
+            <div class="spp-mark"><span>P</span></div>
+            <div class="spp-brand-text"><b>SF Park Predict</b><small>Street parking forecasts</small></div>
+          </div>
+          <span class="spp-arrow" aria-hidden="true"></span>
+          <a class="spp-about" href="{ABOUT_URL}" target="_blank" rel="noopener">About this project <span aria-hidden="true">&#8599;</span></a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.text_input(
+        "Where are you headed?",
+        key="q",
+        placeholder="Search an address or place",
+        label_visibility="collapsed",
+        on_change=on_search,
+    )
+    st.markdown("<div class='spp-eyebrow'>When</div>", unsafe_allow_html=True)
+    day_choice = st.segmented_control(
+        "Day of week",
+        options=[d[:3] for d in WEEKDAYS],
+        key="day",
+        label_visibility="collapsed",
+        selection_mode="single",
+    )
+    if day_choice is None:
+        day_choice = state.get("_last_day", WEEKDAYS[now.weekday()][:3])
+    state["_last_day"] = day_choice
+    ctrl_cols = st.columns(2, gap="medium", vertical_alignment="top")
+    with ctrl_cols[0]:
+        hour = st.select_slider(
+            "Time",
+            options=list(range(24)),
+            key="hour",
+            format_func=hour_label,
+        )
+    with ctrl_cols[1]:
+        blocks = st.select_slider(
+            "Search radius",
+            options=list(range(1, 7)),
+            key="blocks",
+            format_func=lambda n: f"{n} block" if n == 1 else f"{n} blocks",
+        )
+    results_slot = st.container(key="results")
+
+# ------------------------------------------------------------ resolve a search
+if state.pending:
+    with results_slot:
+        st.markdown(
+            "<div class='spp-skeleton'><div class='spp-sk-line w60'></div>"
+            "<div class='spp-sk-hero'></div><div class='spp-sk-card'></div>"
+            "<div class='spp-sk-card'></div></div>",
+            unsafe_allow_html=True,
+        )
+    query = state.pending["query"]
+    try:
+        found = geocode_destination(query)
+        state.dest = {
+            "query": query,
+            "label": short_place(found["display_name"]),
+            "latitude": found["latitude"],
+            "longitude": found["longitude"],
+            "display_name": found["display_name"],
+        }
+        state.lookup_error = None
+    except LookupError:
+        state.lookup_error = (
+            "We couldn't find that place in San Francisco",
+            "Check the spelling, or try a street address or a well-known landmark.",
+        )
+    except Exception:
+        state.lookup_error = (
+            "Place search is unavailable right now",
+            "Try again in a moment, or pick one of the neighborhoods below.",
+        )
+    state.pending = None
+    results_slot.empty()
+    st.rerun()
+
+# -------------------------------------------------------------- run prediction
+dest = state.dest
+radius_miles = blocks * BLOCK_MILES
+weekday_name = next(d for d in WEEKDAYS if d.startswith(day_choice))
+anchor = pd.Timestamp("2024-01-01") + pd.Timedelta(days=WEEKDAYS.index(weekday_name))
+prediction_time = anchor.replace(hour=int(hour))
+when_text = f"{weekday_name[:3]} {hour_label(int(hour))}"
+
+modeled_ids = set(int(b) for b in modeling["BLOCK_ID"].dropna().unique())
+predictions = pd.DataFrame()
+faces = blockfaces.iloc[0:0]
+context: dict = {}
+if dest is not None:
+    lat0, lon0 = float(dest["latitude"]), float(dest["longitude"])
+    local = blockfaces.copy()
+    local["distance_miles"] = distances_in_miles(local["mid_lat"], local["mid_lon"], lat0, lon0)
+    faces = local.loc[local["distance_miles"].le(radius_miles)].copy()
+    ids = faces["block_id"].drop_duplicates()
+    predictions, context = project.predict_nearby_blocks(
+        modeling=modeling,
+        model_results=results,
+        block_ids=ids,
+        prediction_time=prediction_time,
+    )
+    if not predictions.empty:
+        dist = faces.groupby("block_id", as_index=False)["distance_miles"].min()
+        predictions = predictions.merge(dist, left_on="BLOCK_ID", right_on="block_id", how="left")
+        predictions["band"] = predictions["predicted_availability_percent"].map(band_of)
+        predictions["BLOCK_ID"] = predictions["BLOCK_ID"].astype("int64")
+
+by_open = (
+    predictions.sort_values(["predicted_availability_percent", "distance_miles"], ascending=[False, True])
+    if not predictions.empty
+    else predictions
+)
+if state.selected is not None and (
+    predictions.empty or state.selected not in set(predictions["BLOCK_ID"])
+):
+    state.selected = None
+
+# ----------------------------------------------------------------------- map
+def line_trace(lats, lons, color, width, opacity=1.0, name=""):
+    return go.Scattermap(
+        lat=lats, lon=lons, mode="lines", name=name,
+        line={"color": color, "width": width}, opacity=opacity, hoverinfo="skip",
+        showlegend=False,
+    )
+
+
+def segments(frame: pd.DataFrame):
+    lats: list = []
+    lons: list = []
+    for r in frame.itertuples(index=False):
+        lats += [r.endpt1_latitude, r.endpt2_latitude, None]
+        lons += [r.endpt1_longitude, r.endpt2_longitude, None]
+    return lats, lons
+
+
+figure = go.Figure()
+if dest is None:
+    covered = blockfaces.loc[blockfaces["block_id"].isin(modeled_ids)]
+    la, lo = segments(covered)
+    figure.add_trace(line_trace(la, lo, INK, 7, 0.85))
+    figure.add_trace(line_trace(la, lo, GOLD, 3.5, 1.0))
+    center, zoom, view_key = SF_CENTER, 12.3, "landing"
+else:
+    lat0, lon0 = float(dest["latitude"]), float(dest["longitude"])
+    center, zoom = {"lat": lat0, "lon": lon0}, zoom_for(radius_miles)
+    view_key = f"{lat0:.5f},{lon0:.5f},{blocks}"
+    c_lat, c_lon = radius_circle(lat0, lon0, radius_miles)
+    figure.add_trace(
+        go.Scattermap(
+            lat=c_lat, lon=c_lon, mode="lines", fill="toself",
+            fillcolor="rgba(254,214,129,0.22)", line={"color": INK, "width": 1.5},
+            opacity=0.75, hoverinfo="skip", showlegend=False,
+        )
+    )
+    if not faces.empty:
+        mapped = faces.merge(
+            predictions[["BLOCK_ID", "band"]] if not predictions.empty else pd.DataFrame(columns=["BLOCK_ID", "band"]),
+            left_on="block_id", right_on="BLOCK_ID", how="left",
+        )
+        mapped["band"] = mapped["band"].fillna("none")
+        la, lo = segments(mapped)
+        figure.add_trace(line_trace(la, lo, "#ffffff", 9, 0.95))
+        gray = mapped.loc[mapped["band"].eq("none")]
+        if not gray.empty:
+            figure.add_trace(line_trace(*segments(gray), BAND_NONE, 3, 0.9))
+        for band in ("low", "mid", "high"):
+            part = mapped.loc[mapped["band"].eq(band)]
+            if not part.empty:
+                figure.add_trace(line_trace(*segments(part), BAND_COLOR[band], 5.5, 1.0))
+        if state.selected is not None:
+            chosen = mapped.loc[mapped["block_id"].eq(state.selected)]
+            if not chosen.empty:
+                figure.add_trace(line_trace(*segments(chosen), "#201915", 11, 1.0))
+                figure.add_trace(
+                    line_trace(*segments(chosen), BAND_COLOR[chosen["band"].iloc[0]], 6.5, 1.0)
+                )
+    if not predictions.empty:
+        mids = faces.groupby("block_id", as_index=False)[["mid_lat", "mid_lon"]].mean()
+        dots = predictions.merge(mids, left_on="BLOCK_ID", right_on="block_id", how="left", suffixes=("", "_m"))
+        titles, subs = zip(*[split_block(s) for s in dots["STREET_BLOCK"].fillna(dots["STREET_NAME"])])
+        figure.add_trace(
+            go.Scattermap(
+                lat=dots["mid_lat"], lon=dots["mid_lon"], mode="markers",
+                marker={"size": 17, "color": "#ffffff"}, hoverinfo="skip", showlegend=False,
+            )
+        )
+        figure.add_trace(
+            go.Scattermap(
+                lat=dots["mid_lat"], lon=dots["mid_lon"], mode="markers",
+                marker={"size": 11, "color": [BAND_COLOR[b] for b in dots["band"]]},
+                customdata=np.stack(
+                    [
+                        dots["BLOCK_ID"].to_numpy(),
+                        [f"{t} {s}".strip() for t, s in zip(titles, subs)],
+                        dots["predicted_availability_percent"].round(0).astype(int).to_numpy(),
+                        [BAND_LABEL[b] for b in dots["band"]],
+                        dots["distance_miles"].round(2).to_numpy(),
+                    ],
+                    axis=-1,
+                ),
+                hovertemplate="<b>%{customdata[1]}</b><br>%{customdata[2]}% predicted open"
+                "<br>%{customdata[3]} &middot; %{customdata[4]} mi away<extra></extra>",
+                selected={"marker": {"opacity": 1}}, unselected={"marker": {"opacity": 1}},
+                showlegend=False, name="blocks",
+            )
+        )
+        if state.selected is not None:
+            pick = dots.loc[dots["BLOCK_ID"].eq(state.selected)]
+            if not pick.empty:
+                figure.add_trace(
+                    go.Scattermap(
+                        lat=pick["mid_lat"], lon=pick["mid_lon"], mode="markers",
+                        marker={"size": 26, "color": "#201915"}, hoverinfo="skip", showlegend=False,
+                    )
+                )
+                figure.add_trace(
+                    go.Scattermap(
+                        lat=pick["mid_lat"], lon=pick["mid_lon"], mode="markers",
+                        marker={"size": 16, "color": BAND_COLOR[pick["band"].iloc[0]]},
+                        hoverinfo="skip", showlegend=False,
+                    )
+                )
+    figure.add_trace(
+        go.Scattermap(
+            lat=[lat0], lon=[lon0], mode="markers",
+            marker={"size": 42, "color": GOLD}, opacity=0.55, hoverinfo="skip", showlegend=False,
+        )
+    )
+    figure.add_trace(
+        go.Scattermap(
+            lat=[lat0], lon=[lon0], mode="markers",
+            marker={"size": 20, "color": "#ffffff"}, hoverinfo="skip", showlegend=False,
+        )
+    )
+    figure.add_trace(
+        go.Scattermap(
+            lat=[lat0], lon=[lon0], mode="markers",
+            marker={"size": 13, "color": INK},
+            text=[dest["label"]], hovertemplate="<b>%{text}</b><br>Your destination<extra></extra>",
+            showlegend=False,
+        )
+    )
+
+figure.update_layout(
+    map={"style": "carto-positron", "center": center, "zoom": zoom},
+    margin={"l": 0, "r": 0, "t": 0, "b": 0},
+    paper_bgcolor="rgba(0,0,0,0)",
+    showlegend=False,
+    uirevision=view_key,
+    hoverlabel={
+        "bgcolor": "#ffffff", "bordercolor": "#d9d5cc",
+        "font": {"family": "Lato, system-ui, sans-serif", "size": 13, "color": "#151515"},
+    },
+    dragmode="pan",
+    clickmode="event+select",
+)
+
+with st.container(key="mapwrap"):
+    event = st.plotly_chart(
+        figure,
+        key="map",
+        width="stretch",
+        height="stretch",
+        config={"displayModeBar": False, "scrollZoom": True, "responsive": True},
+        on_select="rerun",
+        selection_mode="points",
+    )
+
+picked = None
+try:
+    pts = event.selection.points if event is not None else []
+    for point in pts:
+        cd = point.get("customdata")
+        if cd:
+            picked = int(float(cd[0]))
+            break
+except Exception:
+    picked = None
+if picked is not None and picked != state.last_map_pick:
+    state.last_map_pick = picked
+    if state.selected != picked:
+        state.selected = picked
+        st.rerun()
+elif picked is None:
+    state.last_map_pick = None
+
+# ------------------------------------------------------------ results (panel)
+def gauge_html(pct: float, band: str, big: bool = False) -> str:
+    value = max(0.0, min(100.0, float(pct)))
+    cls = "spp-gauge big" if big else "spp-gauge"
+    return (
+        f"<div class='{cls}' role='img' aria-label='{value:.0f} percent predicted open'>"
+        f"<i style='width:{value:.1f}%;background:{BAND_COLOR[band]}'></i>"
+        "<b style='left:20%'></b><b style='left:40%'></b></div>"
+    )
+
+
+def chips_block(title: str) -> None:
+    st.markdown(f"<div class='spp-eyebrow'>{e(title)}</div>", unsafe_allow_html=True)
+    with st.container(key="chips", horizontal=True, gap="small"):
+        for name in PRESETS:
+            st.button(name, key=f"chip_{name}", on_click=pick_preset, args=(name,))
+
+
+with results_slot:
+    if state.lookup_error is not None:
+        head, body = state.lookup_error
+        st.markdown(
+            f"""<div class="spp-empty spp-empty-warn"><div class="spp-empty-icon">!</div>
+            <h3>{e(head)}</h3><p>{e(body)}</p></div>""",
+            unsafe_allow_html=True,
+        )
+        chips_block("Or start with a neighborhood")
+    elif dest is None:
+        st.markdown(
+            f"""<div class="spp-empty spp-empty-photo"><div class="spp-photo" style="background-image:url({img_uri('intersection.jpg')})"></div>
+            <h3>Where are you parking?</h3>
+            <p>Search a place and pick a day and time. Every nearby block lights up on the map, colored by how open it is predicted to be.</p></div>""",
+            unsafe_allow_html=True,
+        )
+        chips_block("Try a neighborhood")
+    elif predictions.empty:
+        n_metered = faces["blockface_id"].nunique() if not faces.empty else 0
+        body = (
+            f"{n_metered:,} metered blockfaces are in range, but none have sensor history to forecast from."
+            if n_metered
+            else "No metered blocks from the SFpark pilot fall inside this range."
+        )
+        st.markdown(
+            f"""<div class="spp-empty"><div class="spp-empty-icon">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+            <h3>No forecast near {e(dest['label'])}</h3>
+            <p>{e(body)} Try a wider radius or a covered neighborhood.</p></div>""",
+            unsafe_allow_html=True,
+        )
+        st.button("Clear place", key="clear_place", on_click=clear_place, type="tertiary")
+        chips_block("Neighborhoods with forecasts")
+    else:
+        top = by_open.iloc[0]
+        chosen_row = (
+            predictions.loc[predictions["BLOCK_ID"].eq(state.selected)].iloc[0]
+            if state.selected is not None
+            else top
+        )
+        c_title, c_sub = split_block(chosen_row["STREET_BLOCK"] if pd.notna(chosen_row["STREET_BLOCK"]) else chosen_row["STREET_NAME"])
+        c_pct = float(chosen_row["predicted_availability_percent"])
+        c_band = chosen_row["band"]
+        tab = "Selected block" if state.selected is not None else "Best nearby"
+        st.markdown(
+            f"""
+            <div class="spp-hero">
+              <div class="spp-hero-tab">{tab}</div>
+              <div class="spp-hero-top">
+                <div class="spp-hero-name"><span>{e(c_title)}</span><small>{(e(c_sub) + ' &middot; ') if c_sub else ''}{e(chosen_row['PM_DISTRICT_NAME'])}</small></div>
+                <div class="spp-hero-num"><span class="n">{c_pct:.0f}<sup>%</sup></span><small>predicted open</small></div>
+              </div>
+              {gauge_html(c_pct, c_band, big=True)}
+              <div class="spp-hero-foot">
+                <span class="spp-pill-dark"><i style="background:{BAND_COLOR[c_band]}"></i>{BAND_LABEL[c_band]}</span>
+                <span class="spp-pill-light">{chosen_row['distance_miles']:.2f} mi from {e(dest['label'])}</span>
+                <span class="spp-pill-light">{e(when_text)}</span>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        head_cols = st.columns([5, 4], vertical_alignment="center", gap="small")
+        with head_cols[0]:
+            st.markdown(
+                f"<div class='spp-list-title'><b>{len(predictions)} blocks</b> nearby</div>",
+                unsafe_allow_html=True,
+            )
+        with head_cols[1]:
+            st.segmented_control(
+                "Sort", ["Most open", "Closest"], key="sort", label_visibility="collapsed",
+                selection_mode="single",
+            )
+        sort_mode = state.sort or "Most open"
+        ordered = (
+            by_open
+            if sort_mode == "Most open"
+            else predictions.sort_values(["distance_miles", "predicted_availability_percent"], ascending=[True, False])
+        )
+        for rank, (_, row) in enumerate(ordered.head(8).iterrows(), start=1):
+            t, s = split_block(row["STREET_BLOCK"] if pd.notna(row["STREET_BLOCK"]) else row["STREET_NAME"])
+            pct = float(row["predicted_availability_percent"])
+            is_sel = state.selected == int(row["BLOCK_ID"])
+            with st.container(key=f"card_{rank}"):
+                st.markdown(
+                    f"""
+                    <div class="spp-card{' is-selected' if is_sel else ''}">
+                      <div class="spp-card-rank">{rank}</div>
+                      <div class="spp-card-main">
+                        <div class="spp-card-title">{e(t)} <span>{e(s)}</span></div>
+                        <div class="spp-card-meta">{e(row['PM_DISTRICT_NAME'])} &middot; {row['distance_miles']:.2f} mi away</div>
+                        {gauge_html(pct, row['band'])}
+                      </div>
+                      <div class="spp-card-score" style="color:{BAND_COLOR[row['band']]}"><span class="n">{pct:.0f}<sup>%</sup></span><small>{BAND_LABEL[row['band']].replace('Higher availability', 'Higher')}</small></div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                st.button("Show on map", key=f"pick_{rank}", on_click=pick_block, args=(int(row["BLOCK_ID"]),))
+        extra = len(predictions) - 8
+        if extra > 0:
+            st.markdown(
+                f"<div class='spp-more'>+{extra} more on the map. Tap a dot to see it.</div>",
+                unsafe_allow_html=True,
+            )
+        st.markdown(
+            f"<div class='spp-foot-note'>Forecast one hour after {e(when_text)}, based on "
+            f"{int(context.get('matching_rows', 0)):,} past sensor readings from {e(context.get('reference_level', 'similar times'))}.</div>",
+            unsafe_allow_html=True,
+        )
+    with st.expander("Parking patterns in the data"):
+        st.markdown(
+            "<figure class='spp-fig'>"
+            f"<img src='{img_uri('time-of-day.png')}' alt='Bar chart of average parking availability by time of day'>"
+            "<figcaption>Average parking availability by time of day across the SFpark pilot sensor data.</figcaption></figure>"
+            "<figure class='spp-fig'>"
+            f"<img src='{img_uri('supply-by-district.png')}' alt='Bar chart of parking supply by district'>"
+            "<figcaption>Monitored parking supply by district.</figcaption></figure>",
+            unsafe_allow_html=True,
+        )
+    st.markdown(
+        "<div class='spp-disclaimer'>Built on historical SFpark sensor data from 2011 to 2013, "
+        "not live availability. Block geometry: SFMTA/DataSF.</div>",
+        unsafe_allow_html=True,
+    )
+
+# -------------------------------------------------------------------- legend
+with st.container(key="legend"):
+    if dest is None:
+        st.markdown(
+            "<div class='spp-legend'><span class='spp-legend-title'>Map key</span>"
+            f"<span class='spp-legend-item'><i style='background:{GOLD};box-shadow:0 0 0 1.5px {INK}'></i>Blocks with sensor history</span></div>"
+            "<div class='spp-attrib'>&copy; OpenStreetMap contributors &copy; CARTO</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            "<div class='spp-legend'><span class='spp-legend-title'>Predicted open</span>"
+            f"<span class='spp-legend-item'><i style='background:{BAND_LOW}'></i>Under 20%</span>"
+            f"<span class='spp-legend-item'><i style='background:{BAND_MID}'></i>20 to 39%</span>"
+            f"<span class='spp-legend-item'><i style='background:{BAND_HIGH}'></i>40%+</span>"
+            f"<span class='spp-legend-item'><i style='background:{BAND_NONE}'></i>No forecast</span></div>"
+            "<div class='spp-attrib'>&copy; OpenStreetMap contributors &copy; CARTO</div>",
+            unsafe_allow_html=True,
+        )
+
+st.html(
+    """<script>
+    (function () {
+      const doc = window.parent && window.parent.document ? window.parent.document : document;
+      if (doc.__sppSheet) return;
+      doc.__sppSheet = true;
+      doc.addEventListener('click', function (ev) {
+        const handle = ev.target.closest && ev.target.closest('#spp-handle');
+        if (!handle) return;
+        doc.body.classList.toggle('spp-collapsed');
+        const panel = doc.querySelector('.st-key-panel');
+        if (panel) panel.scrollTop = 0;
+        setTimeout(function () { window.parent.dispatchEvent(new Event('resize')); }, 60);
+        setTimeout(function () { window.parent.dispatchEvent(new Event('resize')); }, 350);
+      });
+    })();
+    </script>""",
+    unsafe_allow_javascript=True,
+)
+# Bring the panel back to the top whenever the chosen place changes.
+st.html(
+    "<script>(function(){const d=window.parent&&window.parent.document?window.parent.document:document;"
+    "const p=d.querySelector('.st-key-panel');if(p)p.scrollTop=0;})();</script>"
+    f"<!-- place:{view_key} -->",
+    unsafe_allow_javascript=True,
 )
