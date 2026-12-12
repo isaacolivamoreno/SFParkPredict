@@ -10,6 +10,7 @@ Run with:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import html
 import io
@@ -64,7 +65,7 @@ def inject_css() -> None:
     css = (APP_DIR / "assets" / "style.css").read_text(encoding="utf-8")
     st.markdown(
         "<style>@import url('https://fonts.googleapis.com/css2?family="
-        "Instrument+Sans:wght@400;500;600;700&display=swap');"
+        "Lato:wght@400;700;900&display=swap');"
         + css
         + "</style>",
         unsafe_allow_html=True,
@@ -79,6 +80,20 @@ def markup(fragment: str) -> None:
 
 def esc(value: object) -> str:
     return html.escape(str(value), quote=True)
+
+
+DECK_DIR = APP_DIR / "assets" / "deck"
+DECK_MIME = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+@st.cache_data(show_spinner=False)
+def deck_image(name: str) -> str:
+    """A slide image from assets/deck as a data URI (empty if missing)."""
+    path = DECK_DIR / name
+    if not path.exists():
+        return ""
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{DECK_MIME.get(path.suffix.lower(), 'image/png')};base64,{encoded}"
 
 
 # ---------------------------------------------------------------- data ---
@@ -255,7 +270,7 @@ def render_nav() -> None:
         f"""
         <div class="nav-pill">
           <div class="nav-brand"><span class="nav-mark">P</span>SF Park Predict</div>
-          <span class="nav-note">Historical SFpark data</span>
+          <span class="nav-note"><i></i>Historical SFpark data</span>
           <a class="nav-link" href="{ABOUT_URL}" target="_blank" rel="noopener">About this project</a>
         </div>
         """
@@ -263,12 +278,19 @@ def render_nav() -> None:
 
 
 def render_hero() -> None:
+    photo = deck_image("aerial-hero.jpg")
+    photo_html = (
+        f'<div class="hero-photo" role="img" aria-label="Aerial view of a San Francisco crosswalk" '
+        f'style="background-image:url({photo})"></div>'
+        if photo
+        else ""
+    )
     markup(
         """
         <div class="hero-wrap">
-          <div class="hero-tab">San Francisco</div>
           <div class="hero">
-            <div class="eyebrow">Parking finder</div>
+            <span class="road-arrow a"></span><span class="road-arrow b"></span>
+            <div class="eyebrow">San Francisco parking finder</div>
             <h1>Find a spot before you drive.</h1>
             <p>Pick a destination and an arrival time. See how full nearby metered
             blocks are likely to be, and which ones are your best bet.</p>
@@ -277,8 +299,9 @@ def render_hero() -> None:
               <span class="chip ghost">Not live availability</span>
             </div>
           </div>
-        </div>
         """
+        + photo_html
+        + "</div>"
     )
 
 
@@ -287,7 +310,7 @@ def section(number: str, label: str, title: str, muted: str, sub: str = "") -> N
     markup(
         f"""
         <div class="section">
-          <div class="eyebrow">{esc(number)} / 03 &middot; {esc(label)}</div>
+          <div class="eyebrow"><span class="badge">{esc(number)}</span>{esc(label)}</div>
           <h2>{esc(title)} <span>{esc(muted)}</span></h2>
           {sub_html}
         </div>
@@ -300,6 +323,48 @@ def state_card(icon: str, title: str, body: str) -> None:
         f"""
         <div class="state"><div class="ico">{icon}</div>
         <h3>{esc(title)}</h3><p>{esc(body)}</p></div>
+        """
+    )
+
+
+def render_about_data() -> None:
+    """Real charts from the project slides, tucked into one expander."""
+    figures = [
+        ("chart-availability-by-hour.png", "c1", "Average parking availability by time of day, from the project slides."),
+        ("chart-parking-supply.png", "c2", "Parking supply by district, from the project slides."),
+        ("dashboard-demo.webp", "c3 wide", "The first version of this dashboard, as shown in the final presentation."),
+    ]
+    tiles = "".join(
+        f'<figure class="deck-fig {cls}"><img src="{deck_image(name)}" alt="{esc(caption)}" loading="lazy">'
+        f"<figcaption>{esc(caption)}</figcaption></figure>"
+        for name, cls, caption in figures
+        if deck_image(name)
+    )
+    with st.expander("About the data, from the project slides"):
+        markup(
+            f"""
+            <p class="deck-note">The model learns from SFpark parking sensor data collected on San Francisco
+            metered blocks from 2011 to 2013, joined with special events and weather. The full write up,
+            with the modeling and evaluation, lives on the
+            <a href="{ABOUT_URL}" target="_blank" rel="noopener">project page</a>.</p>
+            <div class="deck-grid">{tiles}</div>
+            """
+        )
+
+
+def render_cta() -> None:
+    photo = deck_image("aerial-side.jpg")
+    style = f' style="background-image:url({photo})"' if photo else ' style="background:#080808"'
+    markup(
+        f"""
+        <div class="cta"{style}>
+          <div class="cta-body">
+            <div class="eyebrow">Group project</div>
+            <h3>Want the full story?</h3>
+            <p>How the data was cleaned, which models were compared, and how they were evaluated.</p>
+            <a href="{ABOUT_URL}" target="_blank" rel="noopener">Read about SF Park Predict &#8599;</a>
+          </div>
+        </div>
         """
     )
 
@@ -389,7 +454,7 @@ def build_map(
             lat=circle_lat,
             lon=circle_lon,
             mode="lines",
-            line={"color": "rgba(28,27,25,0.55)", "width": 1.5},
+            line={"color": "#2862ea", "width": 2.5},
             hoverinfo="skip",
             showlegend=False,
         )
@@ -399,7 +464,7 @@ def build_map(
             lat=[dest_lat],
             lon=[dest_lon],
             mode="markers",
-            marker={"size": 24, "color": "#ffffff"},
+            marker={"size": 26, "color": "#fed681"},
             hoverinfo="skip",
             showlegend=False,
         )
@@ -409,19 +474,20 @@ def build_map(
             lat=[dest_lat],
             lon=[dest_lon],
             mode="markers",
-            marker={"size": 15, "color": "#1c1b19"},
+            marker={"size": 14, "color": "#080808"},
             text=["Your destination"],
             hovertemplate="%{text}<extra></extra>",
             showlegend=False,
         )
     )
-    zoom = 14.2 - math.log2(max(radius_miles, 0.1) / 0.48)
+    # Frame the search circle with breathing room inside the 460px map (3 blocks is about zoom 15).
+    zoom = 13.95 - math.log2(max(radius_miles, 0.05) / 0.48)
     figure.update_layout(
         height=height,
         margin={"l": 0, "r": 0, "t": 0, "b": 0},
         showlegend=False,
         paper_bgcolor="rgba(0,0,0,0)",
-        hoverlabel={"bgcolor": "#fffcf9", "font": {"color": "#1c1b19", "size": 13}, "bordercolor": "rgba(40,32,24,0.15)"},
+        hoverlabel={"bgcolor": "#080808", "font": {"color": "#ffffff", "size": 13, "family": "Lato, sans-serif"}, "bordercolor": "#fed681"},
         map={
             "style": "carto-positron",
             "center": {"lat": dest_lat, "lon": dest_lon},
@@ -646,10 +712,10 @@ else:
           <div class="stat"><span class="num">{top['predicted_availability_percent']:.0f}%</span>
             <span class="lab">Best predicted availability</span>
             <span class="det">{esc(block_name(top['STREET_BLOCK']))}</span></div>
-          <div class="stat"><span class="num">{high_count}</span>
+          <div class="stat s2"><span class="num">{high_count}</span>
             <span class="lab">Blocks with 40%+ open</span>
             <span class="det">of {predicted_count} blocks with sensor history</span></div>
-          <div class="stat"><span class="num">{nearby_count:,}</span>
+          <div class="stat s3"><span class="num">{nearby_count:,}</span>
             <span class="lab">Metered blockfaces nearby</span>
             <span class="det">within about {radius_miles:.2f} mi</span></div>
         </div>
@@ -659,14 +725,14 @@ else:
 legend = "".join(
     f'<span><b style="background:{color}"></b>{esc(label)}</span>' for _, label, color in BANDS
 )
-markup(f'<div class="map-card"><div class="legend">{legend}<span><em></em>Destination</span></div></div>')
+markup(f'<div class="map-card"><div class="legend">{legend}<span><u></u>Search radius</span><span><em></em>Destination</span></div></div>')
 figure = build_map(destination, radius_miles, mapped_faces, height=460)
 st.plotly_chart(
     figure,
     width="stretch",
     config={"displayModeBar": False, "scrollZoom": False, "doubleClick": "reset"},
 )
-st.caption("Gray blocks have no historical sensor data. The thin circle is the search radius, measured in a straight line.")
+st.caption("Gray blocks have no historical sensor data. The blue circle is the search radius, measured in a straight line.")
 
 # ---- 03 ranked list
 if predicted_count:
@@ -679,4 +745,6 @@ if predicted_count:
     )
     markup(rank_cards(best_blocks))
 
+render_about_data()
+render_cta()
 render_footer()
