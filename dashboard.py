@@ -415,7 +415,7 @@ def build_map(
             showlegend=False,
         )
     )
-    zoom = 14.6 - math.log2(max(radius_miles, 0.1) / 0.48)
+    zoom = 14.2 - math.log2(max(radius_miles, 0.1) / 0.48)
     figure.update_layout(
         height=height,
         margin={"l": 0, "r": 0, "t": 0, "b": 0},
@@ -506,9 +506,9 @@ with st.container(key="searchcard"):
     )
     search_blocks = columns[2].slider(
         "Search radius",
-        min_value=3,
-        max_value=10,
-        value=6,
+        min_value=1,
+        max_value=6,
+        value=3,
         format="%d blocks",
         help="About 0.08 mile per block, measured in a straight line.",
     )
