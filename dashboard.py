@@ -306,8 +306,19 @@ modeling = data["modeling"]
 
 # ---------------------------------------------------------------------- state
 now = _now_local()
+DEFAULT_PRESET = "Financial District"
+_default_lat, _default_lon = PRESETS[DEFAULT_PRESET]
 state = st.session_state
-state.setdefault("dest", None)
+state.setdefault(
+    "dest",
+    {
+        "query": DEFAULT_PRESET,
+        "label": DEFAULT_PRESET,
+        "latitude": _default_lat,
+        "longitude": _default_lon,
+        "display_name": f"{DEFAULT_PRESET}, San Francisco",
+    },
+)
 state.setdefault("pending", None)  # a place waiting to be looked up
 state.setdefault("lookup_error", None)
 state.setdefault("selected", None)
@@ -316,7 +327,7 @@ state.setdefault("day", WEEKDAYS[now.weekday()][:3])
 state.setdefault("hour", now.hour)
 state.setdefault("blocks", 3)
 state.setdefault("sort", "Most open")
-state.setdefault("q", "")
+state.setdefault("q", DEFAULT_PRESET)
 
 
 def on_search() -> None:
