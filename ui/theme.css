@@ -34,7 +34,8 @@ html, body, .stApp, [data-testid="stApp"], [data-testid="stAppViewContainer"], [
 [data-testid="stMainBlockContainer"], .block-container { padding: 0 !important; max-width: none !important; }
 [data-testid="stMain"] [data-testid="stVerticalBlock"] { gap: 0; }
 [data-stale="true"], [data-stale="true"] * { opacity: 1 !important; transition: none !important; }
-.stApp * { font-family: var(--font); }
+.stApp *:not([data-testid="stIconMaterial"]) { font-family: var(--font); }
+[data-testid="stIconMaterial"] { font-family: "Material Symbols Rounded" !important; }
 iframe[height="0"], [data-testid="stHtml"] { position: absolute; width: 0; height: 0; overflow: hidden; }
 [data-testid="stElementContainer"]:has(> [data-testid="stHtml"]) { position: absolute; }
 
